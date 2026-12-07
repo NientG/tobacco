@@ -1478,6 +1478,20 @@
     // ==========================================
     // 1. メイン画面ロジック
     // ==========================================
+    // 値が変わったときだけDOMを書き換える（毎秒の無駄な再描画を避ける）
+    const _domCache = new Map();
+    function setText(el, v) {
+      v = String(v);
+      if (_domCache.get(el) === 't' + v) return;
+      _domCache.set(el, 't' + v);
+      el.textContent = v;
+    }
+    function setHtml(el, v) {
+      if (_domCache.get(el) === 'h' + v) return;
+      _domCache.set(el, 'h' + v);
+      el.innerHTML = v;
+    }
+
     function renderHome() {
       const now = Date.now();
       syncDateRollover(now);
@@ -1488,7 +1502,7 @@
       const m = nowDate.getMonth() + 1;
       const d = nowDate.getDate();
       const w = WEEKDAYS_JP[nowDate.getDay()];
-      document.getElementById('home-date-label').textContent = `${y}年${m}月${d}日(${w})`;
+      setText(document.getElementById('home-date-label'), `${y}年${m}月${d}日(${w})`);
 
       // 今日の本数をカウント
       let todayCount = 0;
@@ -1512,24 +1526,24 @@
 
       // 00:00を超えても、今日「＋」を押すまで（todayCount === 0）は前日の喫煙回数を中央に表示
       if (todayCount === 0 && yesterdayCount > 0) {
-        countEl.textContent = yesterdayCount;
+        setText(countEl, yesterdayCount);
         countEl.classList.add('carry-over');
-        unitEl.textContent = `本（前日 ${yesterdayDate.getMonth() + 1}/${yesterdayDate.getDate()} の最終記録）`;
+        setText(unitEl, `本（前日 ${yesterdayDate.getMonth() + 1}/${yesterdayDate.getDate()} の最終記録）`);
         unitEl.classList.add('carry-over');
-        costRowEl.innerHTML = `前日の喫煙金額：<strong>${calcCost(yesterdayCount).toLocaleString()}</strong>円`;
+        setHtml(costRowEl, `前日の喫煙金額：<strong>${calcCost(yesterdayCount).toLocaleString()}</strong>円`);
 
         const prevLastInterval = store.logs.length >= 2
           ? formatDurationHM(lastTs - store.logs[store.logs.length - 2])
           : '初回記録';
         banner.style.display = 'block';
-        document.getElementById('midnight-banner-text').textContent =
-          `前日最後の間隔：${prevLastInterval} ／ 今日の記録はまだ0本です`;
+        setText(document.getElementById('midnight-banner-text'),
+          `前日最後の間隔：${prevLastInterval} ／ 今日の記録はまだ0本です`);
       } else {
-        countEl.textContent = todayCount;
+        setText(countEl, todayCount);
         countEl.classList.remove('carry-over');
-        unitEl.textContent = '本目（今日）';
+        setText(unitEl, '本目（今日）');
         unitEl.classList.remove('carry-over');
-        costRowEl.innerHTML = `今日の喫煙金額：<strong>${calcCost(todayCount).toLocaleString()}</strong>円`;
+        setHtml(costRowEl, `今日の喫煙金額：<strong>${calcCost(todayCount).toLocaleString()}</strong>円`);
         banner.style.display = 'none';
       }
 
@@ -1539,14 +1553,14 @@
 
       if (lastTs) {
         const diff = now - lastTs;
-        elapsedEl.textContent = formatDurationHMS(diff);
+        setText(elapsedEl, formatDurationHMS(diff));
         const ld = new Date(lastTs);
         const lDateStr = getLocalDateKey(lastTs) === todayKey ? '今日' : `${ld.getMonth() + 1}/${ld.getDate()}`;
         const lTimeStr = `${String(ld.getHours()).padStart(2, '0')}:${String(ld.getMinutes()).padStart(2, '0')}`;
-        subEl.textContent = `前回喫煙：${lDateStr} ${lTimeStr}（${formatDurationHM(diff)}前）`;
+        setText(subEl, `前回喫煙：${lDateStr} ${lTimeStr}（${formatDurationHM(diff)}前）`);
       } else {
-        elapsedEl.textContent = '--時間--分';
-        subEl.textContent = '下の「＋」ボタンで記録を開始します';
+        setText(elapsedEl, '--時間--分');
+        setText(subEl, '下の「＋」ボタンで記録を開始します');
       }
 
       document.getElementById('undo-btn').disabled = store.logs.length === 0;
@@ -1604,11 +1618,31 @@
       document.getElementById(id).classList.remove('open');
     }
 
-    setInterval(() => {
-      if (currentTab === 'home') {
-        renderHome();
+    // 毎秒更新：画面が見えている間 かつ ホームタブのときだけ動かす（バックグラウンド中は停止）
+    let homeTimer = null;
+    function startHomeTimer() {
+      if (homeTimer !== null) return;
+      homeTimer = setInterval(() => {
+        if (currentTab === 'home') renderHome();
+      }, 1000);
+    }
+    function stopHomeTimer() {
+      if (homeTimer === null) return;
+      clearInterval(homeTimer);
+      homeTimer = null;
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopHomeTimer();
+      } else {
+        if (currentTab === 'home') renderHome(); // 復帰した瞬間に最新状態へ
+        startHomeTimer();
       }
-    }, 1000);
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && currentTab === 'home') renderHome(); // bfcache復帰対策
+    });
+    if (!document.hidden) startHomeTimer();
 
     // ==========================================
     // 2. カレンダー・履歴画面ロジック
@@ -2235,8 +2269,15 @@
     // Service Worker 登録
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        const reg = () => navigator.serviceWorker.register('./sw.js').catch(() => {});
+        // 初回描画を邪魔しないよう、手が空いたタイミングで登録
+        if ('requestIdleCallback' in window) requestIdleCallback(reg, { timeout: 3000 });
+        else setTimeout(reg, 1000);
       });
+    }
+    // ブラウザによるデータ自動削除を受けにくくする（対応環境のみ・失敗しても無視）
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
     }
 
     // 初期描画
