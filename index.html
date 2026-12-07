@@ -1204,6 +1204,18 @@
         <strong>Android (Chrome)：</strong>右上のメニュー（︙）→「アプリをインストール」または「ホーム画面に追加」
       </p>
     </div>
+
+    <div class="card">
+      <div class="day-detail-title" style="margin-bottom: 8px;">アプリのバージョン</div>
+      <div style="font-size: 13px; color: #4B5563; line-height: 1.9;">
+        画面（HTML）：<strong id="ver-app">-</strong><br>
+        キャッシュ（SW）：<strong id="ver-cache">確認中…</strong>
+      </div>
+      <button class="primary-btn" id="btn-check-update" style="margin-top: 12px;" onclick="checkForUpdate()">更新を確認する</button>
+      <p id="ver-result" style="font-size: 12px; color: #6B7280; margin: 8px 0 0; line-height: 1.6;">
+        新しい版があれば、その場で取り込んで再読み込みします。
+      </p>
+    </div>
   </section>
 
   <!-- ボトムナビゲーション（5タブ） -->
@@ -1306,6 +1318,7 @@
     // ==========================================
     // データ管理・ユーティリティ
     // ==========================================
+    const APP_VERSION = '1.1.0 (2026-12-07)'; // 画面を更新したらここも書き換える
     const STORAGE_KEY = 'smoking_pwa_store_v1';
     const META_KEY = 'smoking_pwa_meta_v1';
     const EXPORT_FILENAME = 'smoking-records.json';
@@ -2242,6 +2255,66 @@
       document.getElementById('input-pack-price').value = store.settings.packPrice;
       document.getElementById('input-sticks-per-pack').value = store.settings.sticksPerPack;
       updateUnitPricePreview();
+      renderVersionInfo();
+    }
+
+    // ---- バージョン表示・更新確認 ----
+    const SW_CACHE_PREFIX = 'smoking-tracker-pwa-';
+
+    async function getActiveCacheName() {
+      if (!('caches' in window)) return null;
+      const keys = await caches.keys();
+      return keys.filter(k => k.startsWith(SW_CACHE_PREFIX)).sort().pop() || null;
+    }
+
+    async function renderVersionInfo() {
+      document.getElementById('ver-app').textContent = APP_VERSION;
+      const el = document.getElementById('ver-cache');
+      try {
+        const name = await getActiveCacheName();
+        el.textContent = name ? name.replace(SW_CACHE_PREFIX, '') : '未登録（オフライン非対応）';
+      } catch (e) {
+        el.textContent = '取得できません';
+      }
+    }
+
+    async function checkForUpdate() {
+      const btn = document.getElementById('btn-check-update');
+      const out = document.getElementById('ver-result');
+      btn.disabled = true;
+      out.textContent = '確認中…';
+      try {
+        // Service Worker 自体の更新も促す
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) reg.update().catch(() => {});
+        }
+        // キャッシュを通さず最新の index.html を取得してバージョンを比較
+        const res = await fetch('./index.html', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const text = await res.text();
+        const m = text.match(/const APP_VERSION = '([^']+)'/);
+        const latest = m ? m[1] : null;
+
+        if (latest && latest === APP_VERSION) {
+          out.textContent = `最新です（${APP_VERSION}）`;
+        } else {
+          // 新しい版をキャッシュへ入れて、そのまま再読み込み（2回起動を待たない）
+          const name = await getActiveCacheName();
+          if (name) {
+            const cache = await caches.open(name);
+            const headers = { 'Content-Type': 'text/html; charset=utf-8' };
+            await cache.put(new URL('./index.html', location.href).href, new Response(text, { headers }));
+            await cache.put(new URL('./', location.href).href, new Response(text, { headers }));
+          }
+          out.textContent = `新しい版${latest ? '（' + latest + '）' : ''}を取り込みました。再読み込みします…`;
+          setTimeout(() => location.reload(), 800);
+          return;
+        }
+      } catch (e) {
+        out.textContent = '確認できませんでした（オフラインの可能性があります）';
+      }
+      btn.disabled = false;
     }
 
     function updateUnitPricePreview() {
