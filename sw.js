@@ -1,4 +1,4 @@
-const CACHE_NAME = 'smoking-tracker-pwa-v4';
+const CACHE_NAME = 'smoking-tracker-pwa-v5';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -19,33 +19,53 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// キャッシュ優先 + 裏で更新（stale-while-revalidate）
-// 電波が弱い場所でも即起動し、更新は次回起動時に反映される
+// 方針:
+//  - 画面(HTML)・manifest : キャッシュ優先 + 裏で更新（次回起動で反映）
+//  - アイコン等の画像     : キャッシュ優先のみ（通信しない＝起動が軽い）
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
 
-  event.respondWith(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.match(req, { ignoreSearch: true }).then((cached) => {
-        const network = fetch(req)
-          .then((res) => {
-            // 200の完全なレスポンスのみキャッシュ（206等でputが例外になるのを防ぐ）
+  const isDoc = req.mode === 'navigate' ||
+    url.pathname.endsWith('/index.html') ||
+    url.pathname.endsWith('/manifest.json') ||
+    url.pathname.endsWith('/');
+
+  event.respondWith((async () => {
+    // caches.match 1回で照合（caches.open → cache.match の2段階を省略）
+    const cached = await caches.match(req, { cacheName: CACHE_NAME, ignoreSearch: true });
+
+    if (cached) {
+      if (isDoc) {
+        // 裏で更新（応答はすぐ返す）
+        event.waitUntil(
+          fetch(req).then(async (res) => {
             if (res && res.status === 200 && res.type === 'basic') {
-              cache.put(req, res.clone()).catch(() => {});
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(req, res.clone());
             }
-            return res;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          event.waitUntil(network);
-          return cached;
-        }
-        return network.then((res) =>
-          res || (req.mode === 'navigate' ? cache.match('./index.html') : Response.error())
+          }).catch(() => {})
         );
-      })
-    )
-  );
+      }
+      return cached;
+    }
+
+    // キャッシュに無い場合のみネットワークへ
+    try {
+      const res = await fetch(req);
+      if (res && res.status === 200 && res.type === 'basic') {
+        const cache = await caches.open(CACHE_NAME);
+        cache.put(req, res.clone()).catch(() => {});
+      }
+      return res;
+    } catch (e) {
+      if (req.mode === 'navigate') {
+        const fallback = await caches.match('./index.html', { cacheName: CACHE_NAME });
+        if (fallback) return fallback;
+      }
+      return Response.error();
+    }
+  })());
 });
