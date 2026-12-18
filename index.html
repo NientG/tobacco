@@ -492,7 +492,7 @@
       font-weight: 700;
       border-radius: 9px;
       cursor: pointer;
-      transition: all 0.15s;
+      transition: background-color 0.15s, color 0.15s;
     }
     .segment-btn.active {
       background: var(--accent-coral);
@@ -1318,7 +1318,9 @@
     // ==========================================
     // データ管理・ユーティリティ
     // ==========================================
-    const APP_VERSION = '1.1.0 (2026-12-07)'; // 画面を更新したらここも書き換える
+    const APP_VERSION = '1.2.0 (2026-12-18)'; // 画面を更新したらここも書き換える
+    // 経過時間の「秒」を表示するか。false にすると更新が1分に1回になり、電池・CPU負荷が最も下がる
+    const SHOW_SECONDS = true;
     const STORAGE_KEY = 'smoking_pwa_store_v1';
     const META_KEY = 'smoking_pwa_meta_v1';
     const EXPORT_FILENAME = 'smoking-records.json';
@@ -1376,8 +1378,8 @@
       return { lastExportAt: null, lastExportCount: 0 };
     }
 
-    function saveStore() {
-      store.logs.sort((a, b) => a - b);
+    function saveStore(needSort = false) {
+      if (needSort) store.logs.sort((a, b) => a - b); // 手動追加時のみ必要
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
       } catch (e) {
@@ -1413,6 +1415,33 @@
     function getUtcDayNumber(y, m, d) {
       return Math.floor(Date.UTC(y, m, d) / 86400000);
     }
+
+    // ---- 二分探索ヘルパー（store.logs は常に昇順） ----
+    // arr[i] >= x となる最初の添字（全件走査・Date生成なしで期間の本数が出せる）
+    function lowerBound(arr, x) {
+      let lo = 0, hi = arr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] < x) lo = mid + 1; else hi = mid;
+      }
+      return lo;
+    }
+    // [startTs, endTs) の本数
+    function countBetween(startTs, endTs) {
+      return lowerBound(store.logs, endTs) - lowerBound(store.logs, startTs);
+    }
+    // (y, m, d0) から nDays 日分の「1日ごとの本数」配列（境界は nDays+1 回の二分探索のみ）
+    function dailyCounts(y, m, d0, nDays) {
+      const out = new Array(nDays);
+      let prev = lowerBound(store.logs, new Date(y, m, d0).getTime());
+      for (let i = 0; i < nDays; i++) {
+        const next = lowerBound(store.logs, new Date(y, m, d0 + i + 1).getTime());
+        out[i] = next - prev;
+        prev = next;
+      }
+      return out;
+    }
+    // ---- /二分探索ヘルパー ----
 
     function formatDateTimeJP(ts) {
       const d = new Date(ts);
@@ -1481,7 +1510,7 @@
       document.documentElement.classList.toggle('light-tab', tab !== 'home');
       window.scrollTo(0, 0);
 
-      if (tab === 'home') renderHome();
+      if (tab === 'home') { renderHome(); startHomeTimer(); } else { stopHomeTimer(); }
       if (tab === 'calendar') renderCalendar();
       if (tab === 'stats') renderStats();
       if (tab === 'data') renderDataScreen();
@@ -1517,19 +1546,12 @@
       const w = WEEKDAYS_JP[nowDate.getDay()];
       setText(document.getElementById('home-date-label'), `${y}年${m}月${d}日(${w})`);
 
-      // 今日の本数をカウント
-      let todayCount = 0;
-
-      // 前日（昨日）のキーと本数をカウント
+      // 今日・前日の本数を二分探索で取得（毎秒の Date 生成・文字列化を排除）
       const yesterdayDate = new Date(y, nowDate.getMonth(), d - 1);
-      const yesterdayKey = getLocalDateKey(yesterdayDate.getTime());
-      let yesterdayCount = 0;
-      for (let k = store.logs.length - 1; k >= 0; k--) {
-        const key = getLocalDateKey(store.logs[k]);
-        if (key === todayKey) todayCount++;
-        else if (key === yesterdayKey) yesterdayCount++;
-        else if (store.logs[k] < yesterdayDate.getTime()) break; // 昨日より前は走査不要
-      }
+      const todayStartTs = new Date(y, nowDate.getMonth(), d).getTime();
+      const iTodayStart = lowerBound(store.logs, todayStartTs);
+      const todayCount = store.logs.length - iTodayStart;
+      const yesterdayCount = iTodayStart - lowerBound(store.logs, yesterdayDate.getTime());
 
       const lastTs = store.logs.length > 0 ? store.logs[store.logs.length - 1] : null;
       const banner = document.getElementById('midnight-banner');
@@ -1566,7 +1588,7 @@
 
       if (lastTs) {
         const diff = now - lastTs;
-        setText(elapsedEl, formatDurationHMS(diff));
+        setText(elapsedEl, SHOW_SECONDS ? formatDurationHMS(diff) : formatDurationHM(diff));
         const ld = new Date(lastTs);
         const lDateStr = getLocalDateKey(lastTs) === todayKey ? '今日' : `${ld.getMonth() + 1}/${ld.getDate()}`;
         const lTimeStr = `${String(ld.getHours()).padStart(2, '0')}:${String(ld.getMinutes()).padStart(2, '0')}`;
@@ -1592,12 +1614,16 @@
       selectedDateKey = getLocalDateKey(now);
 
       const numEl = document.getElementById('today-count');
-      numEl.classList.remove('pop');
-      void numEl.offsetWidth;
-      numEl.classList.add('pop');
-      setTimeout(() => numEl.classList.remove('pop'), 180);
+      // 強制リフロー(offsetWidth)を使わず Web Animations API でポップ演出
+      if (numEl.animate) {
+        numEl.animate(
+          [{ transform: 'scale(1)' }, { transform: 'scale(1.12)' }, { transform: 'scale(1)' }],
+          { duration: 260, easing: 'cubic-bezier(0.175, 0.885, 0.32, 1.275)' }
+        );
+      }
 
       renderHome();
+      restartHomeTimer();
       if (prevLast) {
         showToast(`記録しました（前回から ${formatDurationHM(now - prevLast)}）`);
       } else {
@@ -1622,6 +1648,7 @@
         store.logs.pop();
         saveStore();
         renderHome();
+        restartHomeTimer();
         showToast('1本前に戻しました');
       }
       closeModal('undo-modal');
@@ -1633,22 +1660,44 @@
 
     // 毎秒更新：画面が見えている間 かつ ホームタブのときだけ動かす（バックグラウンド中は停止）
     let homeTimer = null;
+    // 次に表示が変わる瞬間まで待つ（秒表示: 次の秒境界 / 分表示: 前回喫煙からの次の1分境界）
+    function nextTickDelay() {
+      const now = Date.now();
+      if (SHOW_SECONDS) return 1000 - (now % 1000) + 5;
+      const last = store.logs.length ? store.logs[store.logs.length - 1] : null;
+      const toNextMinute = last ? 60000 - ((now - last) % 60000) : 60000;
+      const n = new Date(now);
+      const toMidnight = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1).getTime() - now;
+      return Math.min(toNextMinute, toMidnight) + 5; // 0時の切り替えも逃さない
+    }
+    function scheduleTick() {
+      homeTimer = setTimeout(() => {
+        homeTimer = null;
+        // ホーム表示中 かつ 画面が見えている間だけ次を予約（それ以外は完全停止）
+        if (currentTab === 'home' && !document.hidden) {
+          renderHome();
+          scheduleTick();
+        }
+      }, nextTickDelay());
+    }
     function startHomeTimer() {
       if (homeTimer !== null) return;
-      homeTimer = setInterval(() => {
-        if (currentTab === 'home') renderHome();
-      }, 1000);
+      scheduleTick();
     }
     function stopHomeTimer() {
       if (homeTimer === null) return;
-      clearInterval(homeTimer);
+      clearTimeout(homeTimer);
       homeTimer = null;
+    }
+    function restartHomeTimer() {
+      stopHomeTimer();
+      if (currentTab === 'home' && !document.hidden) startHomeTimer();
     }
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         stopHomeTimer();
-      } else {
-        if (currentTab === 'home') renderHome(); // 復帰した瞬間に最新状態へ
+      } else if (currentTab === 'home') {
+        renderHome(); // 復帰した瞬間に最新状態へ
         startHomeTimer();
       }
     });
@@ -1675,20 +1724,17 @@
     function renderCalendar() {
       document.getElementById('cal-month-label').textContent = `${calYear}年${calMonth + 1}月`;
 
-      const countByDate = {};
-      store.logs.forEach(ts => {
-        const k = getLocalDateKey(ts);
-        countByDate[k] = (countByDate[k] || 0) + 1;
-      });
-
       const grid = document.getElementById('cal-grid');
       grid.innerHTML = '';
+      const frag = document.createDocumentFragment();
 
       const firstDay = new Date(calYear, calMonth, 1);
       const startWeekday = firstDay.getDay();
       const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
       const prevMonthDays = new Date(calYear, calMonth, 0).getDate();
       const todayKey = getLocalDateKey(Date.now());
+      // 表示する42マス分の本数を二分探索で一括取得
+      const cellCounts = dailyCounts(calYear, calMonth, 1 - startWeekday, 42);
 
       for (let i = 0; i < 42; i++) {
         let cellYear = calYear;
@@ -1711,7 +1757,7 @@
         }
 
         const key = `${cellYear}-${String(cellMonth + 1).padStart(2, '0')}-${String(cellDay).padStart(2, '0')}`;
-        const count = countByDate[key] || 0;
+        const count = cellCounts[i];
         const weekday = i % 7;
 
         const cell = document.createElement('div');
@@ -1720,31 +1766,31 @@
           (key === selectedDateKey ? ' selected' : '') +
           (key === todayKey ? ' today' : '');
 
-        cell.onclick = () => {
-          selectedDateKey = key;
-          if (isOther) {
-            calYear = cellYear;
-            calMonth = cellMonth;
-          }
-          renderCalendar();
-        };
+        // クリックは cal-grid への委譲で処理（セルごとのクロージャを作らない）
+        cell.dataset.key = key;
+        if (isOther) {
+          cell.dataset.y = cellYear;
+          cell.dataset.m = cellMonth;
+        }
 
         const dayClass = weekday === 0 ? 'sun' : (weekday === 6 ? 'sat' : '');
         cell.innerHTML = `
           <div class="cal-day-num ${dayClass}">${cellDay}</div>
           <div class="cal-count ${count === 0 ? 'zero' : ''}">${count > 0 ? count : '-'}</div>
         `;
-        grid.appendChild(cell);
+        frag.appendChild(cell);
       }
+      grid.appendChild(frag);
 
       const selDateObj = parseDateKey(selectedDateKey);
-      const dayCount = countByDate[selectedDateKey] || 0;
+      const selStart = selDateObj.getTime();
+      const selEnd = new Date(selDateObj.getFullYear(), selDateObj.getMonth(), selDateObj.getDate() + 1).getTime();
+      const dayCount = countBetween(selStart, selEnd);
 
-      const monthPrefix = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-`;
-      const monthCount = store.logs.filter(ts => getLocalDateKey(ts).startsWith(monthPrefix)).length;
-
-      const yearPrefix = `${calYear}-`;
-      const yearCount = store.logs.filter(ts => getLocalDateKey(ts).startsWith(yearPrefix)).length;
+      const monthCount = countBetween(new Date(calYear, calMonth, 1).getTime(),
+                                      new Date(calYear, calMonth + 1, 1).getTime());
+      const yearCount = countBetween(new Date(calYear, 0, 1).getTime(),
+                                     new Date(calYear + 1, 0, 1).getTime());
 
       const totalCount = store.logs.length;
 
@@ -1770,11 +1816,10 @@
       listEl.innerHTML = '';
 
       const dayEntries = [];
-      store.logs.forEach((ts, globalIdx) => {
-        if (getLocalDateKey(ts) === selectedDateKey) {
-          dayEntries.push({ ts, globalIdx });
-        }
-      });
+      const gi1 = lowerBound(store.logs, selEnd);
+      for (let gi = lowerBound(store.logs, selStart); gi < gi1; gi++) {
+        dayEntries.push({ ts: store.logs[gi], globalIdx: gi });
+      }
 
       if (dayEntries.length === 0) {
         listEl.innerHTML = '<div class="empty-logs">この日の喫煙記録はありません</div>';
@@ -1801,6 +1846,18 @@
         listEl.appendChild(row);
       });
     }
+
+    // カレンダーのセル選択（イベント委譲：リスナーは1つだけ）
+    document.getElementById('cal-grid').addEventListener('click', (e) => {
+      const cell = e.target.closest('.cal-cell');
+      if (!cell) return;
+      selectedDateKey = cell.dataset.key;
+      if (cell.dataset.y !== undefined) {
+        calYear = Number(cell.dataset.y);
+        calMonth = Number(cell.dataset.m);
+      }
+      renderCalendar();
+    });
 
     function deleteLogAt(globalIdx) {
       const ts = store.logs[globalIdx];
@@ -1835,11 +1892,11 @@
         showToast('未来の時刻は追加できません');
         return;
       }
-      while (store.logs.includes(ts)) {
+      while (store.logs[lowerBound(store.logs, ts)] === ts) {
         ts += 1;
       }
       store.logs.push(ts);
-      saveStore();
+      saveStore(true); // 過去日時の追加なのでソートが必要
       closeModal('manual-modal');
       renderCalendar();
       showToast('記録を追加しました');
@@ -1880,12 +1937,6 @@
       const nowMonth = now.getMonth();
       const nowDay = now.getDate();
 
-      const countByDate = {};
-      store.logs.forEach(ts => {
-        const k = getLocalDateKey(ts);
-        countByDate[k] = (countByDate[k] || 0) + 1;
-      });
-
       if (statsMode === 'month') {
         document.getElementById('stat-count-heading').textContent = '喫煙本数（1日あたり）';
         document.getElementById('stat-cost-heading').textContent = '喫煙金額（1日あたり）';
@@ -1894,11 +1945,7 @@
         document.getElementById('stats-period-label').textContent =
           `${statsYear}年${statsMonth + 1}月1日〜${daysInMonth}日`;
 
-        const allDaysValues = [];
-        for (let d = 1; d <= daysInMonth; d++) {
-          const key = `${statsYear}-${String(statsMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-          allDaysValues.push(countByDate[key] || 0);
-        }
+        const allDaysValues = dailyCounts(statsYear, statsMonth, 1, daysInMonth);
 
         let effectiveDays = 0;
         let noteText = '';
@@ -1922,9 +1969,8 @@
 
         const monthlyTotals = [];
         for (let m = 0; m < 12; m++) {
-          const prefix = `${statsYear}-${String(m + 1).padStart(2, '0')}-`;
-          const mCount = store.logs.filter(ts => getLocalDateKey(ts).startsWith(prefix)).length;
-          monthlyTotals.push(mCount);
+          monthlyTotals.push(countBetween(new Date(statsYear, m, 1).getTime(),
+                                          new Date(statsYear, m + 1, 1).getTime()));
         }
 
         let effectiveMonths = 0;
@@ -1971,12 +2017,7 @@
             ? getUtcDayNumber(nowYear, nowMonth, nowDay)
             : getUtcDayNumber(statsYear, 11, 31);
 
-          const dailySeries = [];
-          for (let dayNum = startDayNum; dayNum <= endDayNum; dayNum++) {
-            const d = new Date(dayNum * 86400000);
-            const k = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-            dailySeries.push(countByDate[k] || 0);
-          }
+          const dailySeries = dailyCounts(statsYear, 0, 1, endDayNum - startDayNum + 1);
           updateStatTables(dailySeries);
           document.getElementById('stats-calc-note').textContent =
             statsYear === nowYear
@@ -2086,7 +2127,7 @@
     function renderDataScreen() {
       const total = store.logs.length;
       const jsonStr = getCompactJsonString();
-      const byteLen = new TextEncoder().encode(jsonStr).length;
+      const byteLen = jsonStr.length; // 数字とASCII記号のみ＝文字数がそのままバイト数
 
       document.getElementById('data-total-count').textContent = `${total.toLocaleString()} 本`;
       document.getElementById('data-byte-size').textContent = `(${formatBytes(byteLen)})`;
