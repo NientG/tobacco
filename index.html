@@ -44,7 +44,8 @@
 
     html {
       min-height: 100%;
-      background: var(--bg-dark);
+      /* 上半分は暗色、その他は白：タブバー下にすき間が出ても白でつながる */
+      background: #FFFFFF linear-gradient(var(--bg-dark), var(--bg-dark)) top / 100% 50% no-repeat;
     }
     html.light-tab {
       background: var(--bg-light);
@@ -1318,7 +1319,7 @@
     // ==========================================
     // データ管理・ユーティリティ
     // ==========================================
-    const APP_VERSION = '1.2.0 (2026-12-18)'; // 画面を更新したらここも書き換える
+    const APP_VERSION = '1.2.1 (2026-12-22)'; // 画面を更新したらここも書き換える
     // 経過時間の「秒」を表示するか。false にすると更新が1分に1回になり、電池・CPU負荷が最も下がる
     const SHOW_SECONDS = true;
     const STORAGE_KEY = 'smoking_pwa_store_v1';
